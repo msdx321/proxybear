@@ -77,8 +77,10 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo build --locked --all-features
 ```
 
-CI compiles the executable on every pull request. Default-branch builds also
-compile the release profile so tagged releases can reuse its dependency cache.
+CI builds the executable on every pull request. Default-branch builds warm the
+release dependencies only when the Rust cache has no exact match. Push the
+branch and its matching version tag atomically to let Release handle verification
+once. It runs Clippy and builds the app in parallel, then signs it after both pass.
 
 ## Usage
 

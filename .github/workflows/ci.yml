@@ -33,10 +33,27 @@ jobs:
         with:
           components: clippy,rustfmt
 
+      # An atomic branch + tag push also starts Release for this commit.
+      - name: Check for a matching release tag
+        id: release
+        if: github.event_name == 'push'
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          tag="refs/tags/v${version}"
+          # Match either a lightweight tag or the peeled commit of an annotated tag.
+          if refs="$(git ls-remote --tags origin "$tag" "$tag^{}")" &&
+             grep -q "^$GITHUB_SHA[[:space:]]" <<< "$refs"; then
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+            echo "Release handles verification for $tag at $GITHUB_SHA"
+          fi
+
       - name: Check formatting
+        if: steps.release.outputs.tagged != 'true'
         run: cargo fmt --all -- --check
 
       - name: Restore Rust cache
+        id: rust-cache
+        if: steps.release.outputs.tagged != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: macos-rust-release
@@ -44,12 +61,17 @@ jobs:
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Run clippy
+        if: steps.release.outputs.tagged != 'true'
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Build executable
+        if: steps.release.outputs.tagged != 'true'
         run: cargo build --locked --all-features
 
       # Release tags can restore default-branch caches, but not other tags' caches.
       - name: Warm release build cache
-        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: >-
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          steps.rust-cache.outcome == 'success' &&
+          steps.rust-cache.outputs.cache-hit != 'true'
         run: cargo build --locked --release --all-features
