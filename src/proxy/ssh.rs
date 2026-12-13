@@ -3,9 +3,13 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result, anyhow, bail};
 use russh::{
     client,
-    keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key},
+    keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key},
 };
-use tokio::{sync::oneshot, time::timeout};
+use tokio::{
+    sync::{OnceCell, oneshot},
+    task,
+    time::timeout,
+};
 
 use crate::{
     app::stats::{HostKeyPrompt, ProxyStats},
@@ -16,27 +20,34 @@ const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct Client {
-    connector: Connector,
+    connector: Arc<Connector>,
     /// Dropped together with the handler when the session task ends.
     _closed: oneshot::Sender<()>,
 }
 
 /// Connects the SSH sessions of one proxy run with the settings it started with.
-#[derive(Clone)]
 pub struct Connector {
     ssh: SshConnectConfig,
     stats: Arc<ProxyStats>,
+    /// Loaded private key shared across every session in this proxy run.
+    private_key: OnceCell<Arc<PrivateKey>>,
 }
 
 impl Connector {
     pub fn new(ssh: SshConnectConfig, stats: Arc<ProxyStats>) -> Self {
-        Self { ssh, stats }
+        Self {
+            ssh,
+            stats,
+            private_key: OnceCell::new(),
+        }
     }
 
     /// Connect and authenticate an SSH session.
     ///
     /// The returned receiver resolves once the session has ended for any reason.
-    pub async fn connect(&self) -> Result<(client::Handle<Client>, oneshot::Receiver<()>)> {
+    pub async fn connect(
+        self: &Arc<Self>,
+    ) -> Result<(client::Handle<Client>, oneshot::Receiver<()>)> {
         timeout(SSH_CONNECT_TIMEOUT, self.connect_inner())
             .await
             .with_context(|| {
@@ -47,7 +58,9 @@ impl Connector {
             })?
     }
 
-    async fn connect_inner(&self) -> Result<(client::Handle<Client>, oneshot::Receiver<()>)> {
+    async fn connect_inner(
+        self: &Arc<Self>,
+    ) -> Result<(client::Handle<Client>, oneshot::Receiver<()>)> {
         let ssh = &self.ssh;
         tracing::info!(
             event = "ssh_connecting",
@@ -68,7 +81,7 @@ impl Connector {
         });
         let (closed_tx, closed_rx) = oneshot::channel();
         let handler = Client {
-            connector: self.clone(),
+            connector: Arc::clone(self),
             _closed: closed_tx,
         };
         let mut session = client::connect(ssh_config, (ssh.server.as_str(), ssh.port), handler)
@@ -92,13 +105,14 @@ impl Connector {
                 authenticate_password(&mut session, &ssh.username, &ssh.ssh_password).await?
             }
             AuthMethod::Key => {
-                authenticate_public_key(
-                    &mut session,
-                    &ssh.username,
-                    &ssh.key_path,
-                    &ssh.key_password,
-                )
-                .await?
+                tracing::info!(
+                    event = "ssh_authenticating",
+                    auth = "key",
+                    key_path = %ssh.key_path,
+                    "Authenticating with public key"
+                );
+                let key_pair = self.load_private_key().await?;
+                authenticate_public_key(&mut session, &ssh.username, key_pair).await?
             }
         }
 
@@ -107,6 +121,25 @@ impl Connector {
             "SSH authenticated successfully"
         );
         Ok((session, closed_rx))
+    }
+
+    async fn load_private_key(self: &Arc<Self>) -> Result<Arc<PrivateKey>> {
+        self.private_key
+            .get_or_try_init(|| async {
+                let connector = Arc::clone(self);
+                task::spawn_blocking(move || {
+                    let ssh = &connector.ssh;
+                    let passphrase =
+                        (!ssh.key_password.is_empty()).then_some(ssh.key_password.as_str());
+                    load_secret_key(&ssh.key_path, passphrase)
+                        .map(Arc::new)
+                        .context("failed to load SSH key")
+                })
+                .await
+                .context("SSH key loader task failed")?
+            })
+            .await
+            .cloned()
     }
 }
 
@@ -133,25 +166,15 @@ async fn authenticate_password(
 async fn authenticate_public_key(
     session: &mut client::Handle<Client>,
     username: &str,
-    key_path: &str,
-    key_password: &str,
+    key_pair: Arc<PrivateKey>,
 ) -> Result<()> {
-    tracing::info!(
-        event = "ssh_authenticating",
-        auth = "key",
-        key_path = %key_path,
-        "Authenticating with public key"
-    );
-    let passphrase = (!key_password.is_empty()).then_some(key_password);
-    let key_pair = load_secret_key(key_path, passphrase).context("failed to load SSH key")?;
+    let hash_alg = if key_pair.algorithm().is_rsa() {
+        session.best_supported_rsa_hash().await?.flatten()
+    } else {
+        None
+    };
     let auth_result = session
-        .authenticate_publickey(
-            username,
-            PrivateKeyWithHashAlg::new(
-                Arc::new(key_pair),
-                session.best_supported_rsa_hash().await?.flatten(),
-            ),
-        )
+        .authenticate_publickey(username, PrivateKeyWithHashAlg::new(key_pair, hash_alg))
         .await
         .context("SSH public key authentication failed")?;
     if !auth_result.success() {
@@ -193,3 +216,6 @@ impl client::Handler for Client {
         Ok(false)
     }
 }
+
+#[cfg(test)]
+mod tests;

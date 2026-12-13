@@ -58,10 +58,10 @@ pub async fn run_proxy(
         Arc::clone(&stats),
         format!("Listening on {local_addr}"),
     ));
-    let connector = ssh::Connector::new(runtime.ssh, Arc::clone(&stats));
+    let connector = Arc::new(ssh::Connector::new(runtime.ssh, Arc::clone(&stats)));
     let mut supervisors = JoinSet::<!>::new();
     for index in 0..runtime.pool_size {
-        supervisors.spawn(Arc::clone(&pool).supervise(index, connector.clone()));
+        supervisors.spawn(Arc::clone(&pool).supervise(index, Arc::clone(&connector)));
     }
 
     let mut clients = JoinSet::new();

@@ -143,7 +143,7 @@ impl Pool {
     }
 
     /// Keep slot `index` connected while clients need it, until the proxy stops.
-    pub async fn supervise(self: Arc<Self>, index: usize, connector: ssh::Connector) -> ! {
+    pub async fn supervise(self: Arc<Self>, index: usize, connector: Arc<ssh::Connector>) -> ! {
         loop {
             match connector.connect().await {
                 Ok((handle, closed)) => {
