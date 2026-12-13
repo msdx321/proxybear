@@ -51,7 +51,11 @@ fn write_icon(svg: &str, path: &Path) -> BuildResult<()> {
 }
 
 fn render_rgba(svg: &str) -> BuildResult<Vec<u8>> {
-    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())?;
+    let tree = resvg::usvg::Tree::from_data(
+        svg.as_bytes(),
+        &resvg::usvg::Options::default(),
+        &resvg::usvg::Resolvers::default(),
+    )?;
     let source_size = tree.size().to_int_size();
     let scale = ICON_WIDTH as f32 / source_size.width() as f32;
     let transform = resvg::tiny_skia::Transform::from_scale(scale, scale)
