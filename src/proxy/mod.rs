@@ -171,7 +171,12 @@ async fn handle_client(
         }
     };
 
-    socks::write_reply(&mut stream, socks::REPLY_SUCCEEDED).await?;
+    if let Err(error) = socks::write_reply(&mut stream, socks::REPLY_SUCCEEDED).await {
+        // The client left before pump could take responsibility for closing.
+        let (_, writer) = opened.channel.split();
+        let _ = writer.close().await;
+        return Err(error);
+    }
     if let Err(error) = tunnel::pump(stream, opened.channel, &stats).await {
         if error.ssh_session_failed() {
             tracing::warn!(

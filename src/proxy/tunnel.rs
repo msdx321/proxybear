@@ -107,14 +107,19 @@ pub async fn pump(
         Ok(())
     };
     let result = tokio::select! {
-        result = download => result,
+        result = download => match result {
+            // russh replies to a peer's Close itself, or the session is gone.
+            Ok(()) => return Ok(()),
+            Err(error) => Err(error),
+        },
         result = async {
             upload.await?;
             remote_eof.notified().await;
             Ok(())
         } => result,
     };
-    // russh does not close channels on drop; release it on the server too.
+    // Unblock a session waiting to deliver data before queuing our Close.
+    drop(from_remote);
     let _ = to_remote.close().await;
     result
 }
