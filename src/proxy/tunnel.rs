@@ -66,7 +66,12 @@ pub async fn pump(
                 0 => return to_remote.eof().await.map_err(TunnelError::Ssh),
                 n => {
                     stats.add_up(n);
-                    to_remote.data(&buf[..n]).await.map_err(TunnelError::Ssh)?;
+                    // Let russh split one owned buffer at SSH window and packet
+                    // boundaries without copying through tokio::io::copy.
+                    to_remote
+                        .data_bytes(buf[..n].to_vec())
+                        .await
+                        .map_err(TunnelError::Ssh)?;
                 }
             }
         }
