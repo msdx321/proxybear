@@ -154,21 +154,13 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn validate_ready(&self) -> Result<()> {
-        self.runtime_config().map(|_| ())
-    }
-
-    pub fn runtime_config(&self) -> Result<RuntimeConfig> {
-        let server = self.server.trim();
-        if server.is_empty() {
+        if self.server.trim().is_empty() {
             bail!("server is empty");
         }
-        let username = self.username.trim();
-        if username.is_empty() {
+        if self.username.trim().is_empty() {
             bail!("username is empty");
         }
-        let auth_method = self.auth_method;
-        let key_path = self.key_path.trim();
-        if auth_method.requires_key() && key_path.is_empty() {
+        if self.auth_method.requires_key() && self.key_path.trim().is_empty() {
             bail!("key path is empty");
         }
 
@@ -176,16 +168,21 @@ impl AppConfig {
             bail!("SSH session count must be between 1 and {MAX_POOL_SIZE}");
         }
 
+        Ok(())
+    }
+
+    pub fn runtime_config(&self) -> Result<RuntimeConfig> {
+        self.validate_ready()?;
         Ok(RuntimeConfig {
             listen: ListenConfig {
                 local_addr: self.local_addr,
             },
             ssh: SshConnectConfig {
-                server: server.to_string(),
-                username: username.to_string(),
+                server: self.server.trim().to_string(),
+                username: self.username.trim().to_string(),
                 port: self.port,
-                auth_method,
-                key_path: expand_home(key_path),
+                auth_method: self.auth_method,
+                key_path: expand_home(self.key_path.trim()),
                 key_password: self.key_password.clone(),
                 ssh_password: self.ssh_password.clone(),
                 host_fingerprint: self.host_fingerprint.clone(),
