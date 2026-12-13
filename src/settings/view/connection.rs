@@ -1,13 +1,14 @@
 use gpui::{prelude::*, *};
+use gpui_base::SelectableText;
 use gpui_component::{
     ActiveTheme, Disableable, IconName, Sizable,
     button::{Button, ButtonGroup, ButtonVariants},
     h_flex,
-    input::Input,
+    input::{Input, InputState},
     v_flex,
 };
 
-use super::{SettingsView, group, input, page_header, row, row_with};
+use super::{SettingsView, group, input, page_header, row, row_with, value};
 use crate::{
     config::{AuthMethod, MAX_POOL_SIZE},
     settings::SettingsField,
@@ -28,12 +29,14 @@ impl SettingsView {
         let connection_error = form.connection_error();
         let can_start = save_error.is_none() && connection_error.is_none();
         let can_save = dirty && save_error.is_none();
-        let message: Option<(SharedString, Hsla)> = app
-            .stats_snapshot
-            .last_error
-            .clone()
-            .map(|error| (error.into(), cx.theme().danger))
-            .or_else(|| save_error.map(|error| (error.into(), cx.theme().warning)))
+        let message: Option<(SharedString, Hsla)> = save_error
+            .map(|error| (error.into(), cx.theme().warning))
+            .or_else(|| {
+                app.stats_snapshot
+                    .last_error
+                    .clone()
+                    .map(|error| (error.into(), cx.theme().danger))
+            })
             .or_else(|| {
                 app.feedback
                     .clone()
@@ -51,24 +54,28 @@ impl SettingsView {
                 })
             });
 
+        let host_key = if let Some(key) = host_key {
+            row_with(
+                "Host key",
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(11.))
+                    .child(SelectableText::new("saved-key", key)),
+                self.button("forget-host-key", "Forget", SettingsField::ForgetHostKey)
+                    .small()
+                    .danger()
+                    .ghost(),
+                cx,
+            )
+        } else {
+            row("Host key", value("Verify on first connection", cx), cx)
+        };
         let server = group(
             Some("SSH server"),
             [
-                row("Hostname", input(&self.server, 260.), cx),
-                row("Port", input(&self.port, 80.), cx),
+                row("Hostname and port", endpoint(&self.server, &self.port), cx),
                 row("Username", input(&self.username, 260.), cx),
-                row_with(
-                    "Host key",
-                    div().truncate().child(host_key.clone().unwrap_or_else(|| {
-                        "Not verified yet. You will be asked on the next connection.".into()
-                    })),
-                    self.button("forget-host-key", "Forget", SettingsField::ForgetHostKey)
-                        .small()
-                        .danger()
-                        .ghost()
-                        .disabled(host_key.is_none()),
-                    cx,
-                ),
+                host_key,
             ],
             cx,
         );
@@ -105,7 +112,7 @@ impl SettingsView {
                 ),
                 row_with(
                     "Passphrase",
-                    "Leave empty if the key is not encrypted. Stored in your Keychain.",
+                    "Stored in your Keychain.",
                     masked(&self.key_password),
                     cx,
                 ),
@@ -128,21 +135,18 @@ impl SettingsView {
             Some("Local proxy"),
             [
                 row_with(
-                    "SOCKS5 address",
+                    "SOCKS5 address and port",
                     if form.exposes_proxy() {
                         div().text_color(cx.theme().danger).child(EXPOSED_WARNING)
                     } else {
-                        div().child("No authentication. Keep it on a loopback address.")
+                        div().child("No authentication. Use a loopback address.")
                     },
-                    input(&self.local_ip, 180.),
+                    endpoint(&self.local_ip, &self.local_port),
                     cx,
                 ),
-                row("SOCKS5 port", input(&self.local_port, 80.), cx),
                 row_with(
                     "SSH sessions",
-                    format!(
-                        "Parallel SSH connections, 1 to {MAX_POOL_SIZE}. New connections use the least busy one."
-                    ),
+                    format!("New connections use the least busy of 1–{MAX_POOL_SIZE} sessions."),
                     input(&self.pool_size, 64.),
                     cx,
                 ),
@@ -161,12 +165,8 @@ impl SettingsView {
                     .child(
                         v_flex()
                             .p_6()
-                            .gap_5()
-                            .child(page_header(
-                                "Connection",
-                                "The SSH server ProxyBear tunnels through, and the local proxy it serves.",
-                                cx,
-                            ))
+                            .gap_4()
+                            .child(page_header("Connection"))
                             .child(server)
                             .child(auth)
                             .child(proxy),
@@ -179,6 +179,7 @@ impl SettingsView {
                     .px_6()
                     .py_3()
                     .border_t_1()
+                    .bg(cx.theme().secondary)
                     .border_color(cx.theme().border)
                     .child(
                         div()
@@ -195,7 +196,10 @@ impl SettingsView {
                                 .ghost(),
                         )
                     })
-                    .child(self.button("save", "Save", SettingsField::Save).disabled(!can_save))
+                    .child(
+                        self.button("save", "Save", SettingsField::Save)
+                            .disabled(!can_save),
+                    )
                     .child(
                         self.button(
                             "start",
@@ -213,7 +217,15 @@ impl SettingsView {
     }
 }
 
-fn masked(state: &Entity<gpui_component::input::InputState>) -> impl IntoElement {
+fn endpoint(host: &Entity<InputState>, port: &Entity<InputState>) -> impl IntoElement {
+    h_flex()
+        .gap_1p5()
+        .child(input(host, 176.))
+        .child(":")
+        .child(input(port, 68.))
+}
+
+fn masked(state: &Entity<InputState>) -> impl IntoElement {
     div()
         .w(px(260.))
         .child(Input::new(state).small().mask_toggle())

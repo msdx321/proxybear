@@ -4,6 +4,7 @@ use std::{
     collections::VecDeque,
     fs,
     io::{self, Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -14,9 +15,11 @@ const MAX_LOG_LINES: usize = 400;
 pub struct LogTail {
     path: PathBuf,
     path_label: String,
+    inode: Option<u64>,
     offset: u64,
-    lines: VecDeque<SharedString>,
-    status: String,
+    lines: VecDeque<(usize, SharedString)>,
+    next_id: usize,
+    status: &'static str,
     error: Option<String>,
 }
 
@@ -26,40 +29,34 @@ impl LogTail {
         Self {
             path,
             path_label,
+            inode: None,
             offset: 0,
             lines: VecDeque::new(),
-            status: "Waiting for log file".into(),
+            next_id: 0,
+            status: "Waiting for log file",
             error: None,
         }
     }
 
-    pub fn refresh(&mut self) -> usize {
+    pub fn refresh(&mut self) {
         match self.read_new() {
-            Ok(0) if self.lines.is_empty() => {
+            Ok(()) => {
                 self.error = None;
-                self.status = "Log file is empty".into();
-                0
-            }
-            Ok(0) => {
-                self.error = None;
-                self.status = format!("Live, {} lines", self.lines.len());
-                0
-            }
-            Ok(added) => {
-                self.error = None;
-                self.status = format!("Live, {} lines, {added} new", self.lines.len());
-                added
+                self.status = if self.lines.is_empty() {
+                    "Log file is empty"
+                } else {
+                    "Live"
+                };
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.offset = 0;
                 self.error = None;
-                self.status = "No log file yet".into();
-                0
+                self.lines.clear();
+                self.status = "No log file yet";
             }
             Err(error) => {
                 self.error = Some(format!("Could not read log: {error}"));
-                self.status = "Log read error".into();
-                0
+                self.status = "Log read error";
             }
         }
     }
@@ -73,7 +70,7 @@ impl LogTail {
         self.offset = 0;
         self.lines.clear();
         self.error = None;
-        self.status = "Log cleared".into();
+        self.status = "Log cleared";
         Ok(())
     }
 
@@ -86,46 +83,45 @@ impl LogTail {
     }
 
     pub fn status(&self) -> &str {
-        &self.status
+        self.status
     }
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
 
-    pub fn lines(&self) -> &VecDeque<SharedString> {
+    pub fn lines(&self) -> &VecDeque<(usize, SharedString)> {
         &self.lines
     }
 
-    fn read_new(&mut self) -> io::Result<usize> {
-        let metadata = fs::metadata(&self.path)?;
+    fn read_new(&mut self) -> io::Result<()> {
+        let mut file = fs::File::open(&self.path)?;
+        let metadata = file.metadata()?;
         let len = metadata.len();
-        if len < self.offset {
+        // A rotated file may already be larger than the previous one.
+        if self.inode != Some(metadata.ino()) || len < self.offset {
+            self.inode = Some(metadata.ino());
             self.offset = 0;
             self.lines.clear();
-            self.status = "Log rotated or truncated".into();
         }
         if len == self.offset {
-            return Ok(0);
+            return Ok(());
         }
 
-        let mut file = fs::File::open(&self.path)?;
         file.seek(SeekFrom::Start(self.offset))?;
 
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        self.offset = len;
+        file.take(len - self.offset).read_to_end(&mut bytes)?;
+        self.offset += bytes.len() as u64;
 
-        let mut added = 0;
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            self.push_line(line);
-            added += 1;
+        // On first open, skip older entries before allocating strings for the viewer.
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<_> = text.lines().rev().take(MAX_LOG_LINES).collect();
+        self.lines.retain_back(MAX_LOG_LINES - lines.len());
+        for line in lines.into_iter().rev() {
+            self.lines.push_back((self.next_id, line.to_owned().into()));
+            self.next_id += 1;
         }
-        Ok(added)
-    }
-
-    fn push_line(&mut self, line: &str) {
-        self.lines.retain_back(MAX_LOG_LINES - 1);
-        self.lines.push_back(line.to_owned().into());
+        Ok(())
     }
 }

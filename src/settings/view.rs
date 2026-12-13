@@ -21,6 +21,7 @@ use crate::{
 pub struct SettingsView {
     app: Entity<ProxyBear>,
     view: WeakEntity<Self>,
+    logo: Icon,
     server: Entity<InputState>,
     username: Entity<InputState>,
     port: Entity<InputState>,
@@ -32,7 +33,7 @@ pub struct SettingsView {
     local_port: Entity<InputState>,
     log_query: Entity<InputState>,
     log_filter: logs::LineFilter,
-    log_scroll: ScrollHandle,
+    log_list: logs::LogList,
     log_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -43,8 +44,9 @@ impl SettingsView {
         let log_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let mut subscriptions = vec![
             cx.observe(&app, |_, _, cx| cx.notify()),
-            cx.subscribe(&log_query, |_, _, event: &InputEvent, cx| {
+            cx.subscribe(&log_query, |view, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    view.log_list = logs::LogList::default();
                     cx.notify();
                 }
             }),
@@ -69,6 +71,7 @@ impl SettingsView {
             state
         };
         Self {
+            logo: Icon::default().data(include_bytes!("../../assets/bear-smile-svgrepo-com.svg")),
             server: input(
                 form.server,
                 "host.example.com",
@@ -84,7 +87,12 @@ impl SettingsView {
                 false,
                 SettingsField::KeyPath,
             ),
-            key_password: input(form.key_password, "None", true, SettingsField::KeyPassword),
+            key_password: input(
+                form.key_password,
+                "For encrypted keys",
+                true,
+                SettingsField::KeyPassword,
+            ),
             ssh_password: input(
                 form.ssh_password,
                 "Required",
@@ -97,7 +105,7 @@ impl SettingsView {
             log_filter: logs::LineFilter::default(),
             app,
             view: cx.entity().downgrade(),
-            log_scroll: ScrollHandle::new(),
+            log_list: logs::LogList::default(),
             log_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -132,7 +140,6 @@ impl SettingsView {
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<> {
         let app = self.app.clone();
         let view = self.view.clone();
-        let scroll = self.log_scroll.clone();
         move |_, window, cx| {
             let sync = matches!(field, SettingsField::ChooseKey | SettingsField::Revert);
             let reset_logs = matches!(
@@ -144,7 +151,7 @@ impl SettingsView {
                 let _ = view.update(cx, |view, cx| view.sync_inputs(window, cx));
             }
             if reset_logs {
-                scroll.set_offset(point(px(0.), px(0.)));
+                let _ = view.update(cx, |view, _| view.log_list = logs::LogList::default());
             }
         }
     }
@@ -225,7 +232,7 @@ impl SettingsView {
         let stats = &app.stats_snapshot;
         let state = ConnectionState::of(stats, app.proxy.is_running());
         v_flex()
-            .w(px(180.))
+            .w(px(168.))
             .h_full()
             .flex_shrink_0()
             .p_3()
@@ -234,12 +241,14 @@ impl SettingsView {
             .border_r_1()
             .border_color(cx.theme().border)
             .child(
-                div()
-                    .px_3()
+                h_flex()
+                    .gap_2()
+                    .px_2()
                     .pt_2()
                     .pb_4()
                     .text_base()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.logo.clone().size_6())
                     .child("ProxyBear"),
             )
             .child(self.nav_item(
@@ -266,9 +275,12 @@ impl SettingsView {
             .child(div().flex_1())
             .child(
                 v_flex()
-                    .gap_1()
-                    .px_2()
-                    .py_2()
+                    .gap_2()
+                    .mx_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .pt_3()
+                    .pb_2()
                     .child(
                         h_flex()
                             .gap_2()
@@ -276,22 +288,31 @@ impl SettingsView {
                             .child(div().size_2().rounded_full().bg(state.color(cx)))
                             .child(state.label()),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(traffic(stats)),
+                    .children(
+                        [
+                            ("↑ Upload", stats.bytes_up),
+                            ("↓ Download", stats.bytes_down),
+                        ]
+                        .map(|(label, bytes)| {
+                            h_flex()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label)
+                                .child(format_bytes(bytes))
+                        }),
                     ),
             )
     }
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = match self.app.read(cx).active_tab {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.app.read(cx).active_tab;
+        let page = match tab {
             SettingsTab::General => self.general(cx).into_any_element(),
             SettingsTab::Connection => self.connection(cx).into_any_element(),
-            SettingsTab::Logs => self.logs(cx).into_any_element(),
+            SettingsTab::Logs => self.logs(window, cx).into_any_element(),
         };
         div()
             .flex()
@@ -353,33 +374,11 @@ impl ConnectionState {
     }
 }
 
-fn traffic(stats: &StatsSnapshot) -> String {
-    format!(
-        "↑ {}   ↓ {}",
-        format_bytes(stats.bytes_up),
-        format_bytes(stats.bytes_down)
-    )
-}
-
-fn page_header(
-    title: &'static str,
-    description: impl Into<SharedString>,
-    cx: &App,
-) -> impl IntoElement {
-    v_flex()
-        .gap_1()
-        .child(
-            div()
-                .text_xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(description.into()),
-        )
+fn page_header(title: &'static str) -> impl IntoElement {
+    div()
+        .text_xl()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title)
 }
 
 /// A rounded box of rows separated by hairlines, with an optional heading.
@@ -440,8 +439,8 @@ fn row_inner(
     h_flex()
         .gap_4()
         .px_4()
-        .py_2p5()
-        .min_h(px(44.))
+        .py_2()
+        .min_h(px(40.))
         .child(
             v_flex()
                 .flex_1()

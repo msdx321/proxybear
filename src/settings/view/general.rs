@@ -1,13 +1,14 @@
 //! Renders proxy status, host key confirmation, and startup settings.
 
 use gpui::{prelude::*, *};
+use gpui_base::SelectableText;
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable, button::ButtonVariants, h_flex, v_flex,
 };
 
 use super::{
     ConnectionState, SettingsView, connection::EXPOSED_WARNING, group, page_header, row, row_with,
-    traffic, value,
+    value,
 };
 use crate::{
     app::stats::HostKeyPrompt,
@@ -20,7 +21,7 @@ impl SettingsView {
         let stats = &app.stats_snapshot;
         let running = app.proxy.is_running();
         let state = ConnectionState::of(stats, running);
-        let config = app.config().clone();
+        let config = app.config();
         let ready = config.validate_ready().is_ok();
         let server = if config.server.is_empty() {
             "Not set up".to_owned()
@@ -30,7 +31,7 @@ impl SettingsView {
         let detail = if running {
             stats.status.clone()
         } else if ready {
-            "Start the proxy to route traffic through your SSH server.".into()
+            "Ready to connect.".into()
         } else {
             "Add your SSH server details to get started.".into()
         };
@@ -80,7 +81,6 @@ impl SettingsView {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .truncate()
                             .child(detail),
                     ),
             )
@@ -110,7 +110,6 @@ impl SettingsView {
                 )
             },
             row("SSH server", value(server, cx), cx),
-            row("Traffic", value(traffic(stats), cx), cx),
         ]);
 
         div()
@@ -121,11 +120,7 @@ impl SettingsView {
                 v_flex()
                     .p_6()
                     .gap_5()
-                    .child(page_header(
-                        "General",
-                        "Proxy status and what happens at startup.",
-                        cx,
-                    ))
+                    .child(page_header("General"))
                     .children(
                         stats
                             .host_key_prompt
@@ -160,7 +155,7 @@ impl SettingsView {
                         cx,
                     ))
                     .child(group(
-                        None,
+                        Some("About"),
                         [
                             row_with(
                                 "Version",
@@ -298,5 +293,10 @@ fn fingerprint(label: &'static str, fingerprint: String, cx: &App) -> impl IntoE
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         )
-        .child(div().font_family("Menlo").text_xs().child(fingerprint))
+        .child(
+            div()
+                .font_family("Menlo")
+                .text_xs()
+                .child(SelectableText::new(label, fingerprint)),
+        )
 }
