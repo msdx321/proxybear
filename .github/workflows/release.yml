@@ -19,42 +19,49 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Verify and package
+  prepare:
+    name: Validate release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
+
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v7
+        with:
+          # Keep the event's commit pinned on push. Only manual rebuilds resolve a tag.
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
+
+      - name: Check package version
+        run: |
+          cargo_version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          if [ "v$cargo_version" != "$RELEASE_TAG" ]; then
+            echo "Cargo.toml version $cargo_version does not match tag $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+  verify:
+    name: Verify release
+    needs: prepare
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 35
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy,rustfmt
-
-      - name: Validate release tag
-        run: |
-          case "$RELEASE_TAG" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *)
-              echo "Release tag must look like vX.Y.Z, got: $RELEASE_TAG" >&2
-              exit 1
-              ;;
-          esac
-
-          cargo_version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
-          tag_version="${RELEASE_TAG#v}"
-          if [ "$cargo_version" != "$tag_version" ]; then
-            echo "Cargo.toml version $cargo_version does not match tag $RELEASE_TAG" >&2
-            exit 1
-          fi
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -64,10 +71,32 @@ jobs:
         with:
           shared-key: macos-rust-release
           cache-bin: false
-          cache-on-failure: true
+          save-if: 'false'
 
       - name: Run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  build:
+    name: Build app bundle
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-rust-release
+          cache-bin: false
+          save-if: 'false'
 
       - name: Install cargo-binstall
         uses: cargo-bins/cargo-binstall@v1.25.3
@@ -79,9 +108,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: cargo binstall cargo-bundle --version '=0.11.0' --strategies quick-install --no-confirm
 
-      - name: Install uv for DMG packaging
-        uses: astral-sh/setup-uv@v10.0.1
-
       - name: Build app bundle
         run: |
           cargo bundle --release --all-features --format osx
@@ -92,6 +118,41 @@ jobs:
             echo "Set SUPublicEDKey in bundle/macos-info.plist before releasing" >&2
             exit 1
           fi
+          # Preserve executable permissions across the artifact transfer.
+          tar -cf ProxyBear.tar -C target/release/bundle/osx ProxyBear.app
+
+      - name: Upload unsigned bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-bundle
+          path: ProxyBear.tar
+          if-no-files-found: error
+
+  package:
+    name: Sign and verify installation image
+    needs: [prepare, verify, build]
+    runs-on: macos-26
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      - name: Download unsigned bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: unsigned-bundle
+
+      - name: Unpack app bundle
+        run: |
+          mkdir -p target/release/bundle/osx
+          tar -xf ProxyBear.tar -C target/release/bundle/osx
+          test -x target/release/bundle/osx/ProxyBear.app/Contents/MacOS/proxybear
+
+      - name: Install uv for DMG packaging
+        uses: astral-sh/setup-uv@v10.0.1
 
       - name: Embed Sparkle
         run: bundle/embed-sparkle.sh target/release/bundle/osx/ProxyBear.app target/sparkle
@@ -186,7 +247,7 @@ jobs:
 
   publish:
     name: Publish release
-    needs: build
+    needs: [prepare, package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -202,9 +263,12 @@ jobs:
       - name: Checkout release notes renderer
         uses: actions/checkout@v7
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
           path: source
+
+      - name: Check release tag still points to the verified commit
+        run: test "$(git -C source rev-parse HEAD)" = "${{ needs.prepare.outputs.commit }}"
 
       - uses: astral-sh/setup-uv@v10.0.1
 
