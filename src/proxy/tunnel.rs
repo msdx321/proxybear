@@ -2,9 +2,10 @@
 
 use std::{error::Error, fmt, io};
 
+use bytes::{Bytes, BytesMut};
 use russh::{ChannelMsg, client};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::Notify,
 };
@@ -12,6 +13,9 @@ use tokio::{
 use crate::app::stats::ProxyStats;
 
 const TUNNEL_BUFFER_SIZE: usize = 64 * 1024;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug)]
 pub enum TunnelError {
@@ -43,6 +47,19 @@ impl Error for TunnelError {
     }
 }
 
+async fn read_upload(
+    reader: &mut (impl AsyncRead + Unpin),
+    buf: &mut BytesMut,
+) -> io::Result<Bytes> {
+    // Fill the unused tail across small reads. Once it gets short, reclaim the
+    // allocation if russh has released its slices, or allocate a fresh one.
+    if buf.capacity() < 16 * 1024 {
+        buf.reserve(TUNNEL_BUFFER_SIZE);
+    }
+    reader.read_buf(buf).await?;
+    Ok(buf.split().freeze())
+}
+
 /// Copy data until both sides send EOF or the SSH channel closes.
 ///
 /// The two directions run concurrently so a full SSH window in one direction
@@ -56,24 +73,16 @@ pub async fn pump(
     let (mut local_read, mut local_write) = stream.split();
 
     let upload = async {
-        let mut buf = vec![0; TUNNEL_BUFFER_SIZE];
+        let mut buf = BytesMut::with_capacity(TUNNEL_BUFFER_SIZE);
         loop {
-            match local_read
-                .read(&mut buf)
+            let data = read_upload(&mut local_read, &mut buf)
                 .await
-                .map_err(TunnelError::LocalIo)?
-            {
-                0 => return to_remote.eof().await.map_err(TunnelError::Ssh),
-                n => {
-                    stats.add_up(n);
-                    // Let russh split one owned buffer at SSH window and packet
-                    // boundaries without copying through tokio::io::copy.
-                    to_remote
-                        .data_bytes(buf[..n].to_vec())
-                        .await
-                        .map_err(TunnelError::Ssh)?;
-                }
+                .map_err(TunnelError::LocalIo)?;
+            if data.is_empty() {
+                return to_remote.eof().await.map_err(TunnelError::Ssh);
             }
+            stats.add_up(data.len());
+            to_remote.data_bytes(data).await.map_err(TunnelError::Ssh)?;
         }
     };
     let remote_eof = Notify::new();

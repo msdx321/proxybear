@@ -5886,6 +5886,7 @@ version = "1.4.0"
 dependencies = [
  "anyhow",
  "auto-launch",
+ "bytes",
  "directories",
  "futures",
  "gpui-base",
