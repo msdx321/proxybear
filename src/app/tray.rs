@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use anyhow::{Context, Result};
@@ -144,7 +144,7 @@ impl TrayMenu {
             let _: () = msg_send![ns_menu, setDelegate: &*delegate];
         }
 
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(|event| {
             let action = match event.id.as_ref() {
                 "start_stop" => Some(MenuAction::StartStop),
                 "settings" => Some(MenuAction::Settings),
@@ -157,7 +157,7 @@ impl TrayMenu {
             if let (Some(action), Some(tx)) = (action, menu_sender().as_mut()) {
                 let _ = tx.try_send(action);
             }
-        }));
+        })));
 
         Ok(Self {
             _tray: tray,
