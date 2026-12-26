@@ -1,6 +1,6 @@
 [package]
 name = "proxybear"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2024"
 rust-version = "1.100"
 description = "Native macOS menu-bar SSH SOCKS proxy."
