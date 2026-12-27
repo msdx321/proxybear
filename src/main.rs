@@ -47,6 +47,8 @@ struct ProxyBear {
     config_path: String,
     feedback: Option<String>,
     settings_window: Option<WindowHandle<Root>>,
+    /// Present while the settings window is opening.
+    settings_task: Option<gpui::Task<()>>,
     menu_open: bool,
     stats_task: Option<gpui::Task<()>>,
     log_task: Option<gpui::Task<()>>,
@@ -94,6 +96,7 @@ impl ProxyBear {
             config_path,
             feedback: None,
             settings_window: None,
+            settings_task: None,
             menu_open: false,
             stats_task: None,
             log_task: None,
@@ -247,64 +250,65 @@ impl ProxyBear {
             }
             self.settings_window = None;
         }
+        if self.settings_task.is_some() {
+            return;
+        }
         self.refresh_stats(cx);
         let app = cx.entity();
-        // Defer construction so input initialization can read the app entity.
-        cx.defer(move |cx| {
-            let result = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(780.), px(680.)),
-                        cx,
-                    ))),
-                    window_min_size: Some(size(px(680.), px(520.))),
-                    titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("ProxyBear Settings".into()),
-                        ..Default::default()
-                    }),
+        let bounds = Bounds::centered(None, size(px(780.), px(680.)), cx);
+        let window = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(680.), px(520.))),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("ProxyBear Settings".into()),
                     ..Default::default()
-                },
-                |window, cx| {
-                    let weak = app.downgrade();
-                    window.on_window_should_close(cx, move |window, cx| {
-                        let Some(app) = weak.upgrade() else {
-                            return true;
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let weak = app.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    let Some(app) = weak.upgrade() else {
+                        return true;
+                    };
+                    if !app.read(cx).has_unsaved_changes() {
+                        app.update(cx, |app, cx| app.settings_closed(cx));
+                        return true;
+                    }
+                    let answer = window.prompt(
+                        PromptLevel::Warning,
+                        "Save changes to your connection settings?",
+                        Some("Your changes are lost if you don't save them."),
+                        &[
+                            PromptButton::Ok("Save".into()),
+                            PromptButton::Other("Don't Save".into()),
+                            PromptButton::Cancel("Cancel".into()),
+                        ],
+                        cx,
+                    );
+                    let handle = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        let Ok(answer) = answer.await else {
+                            return;
                         };
-                        if !app.read(cx).has_unsaved_changes() {
+                        let close = app.update(cx, |app, cx| app.resolve_close(answer, cx));
+                        if close {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
                             app.update(cx, |app, cx| app.settings_closed(cx));
-                            return true;
                         }
-                        let answer = window.prompt(
-                            PromptLevel::Warning,
-                            "Save changes to your connection settings?",
-                            Some("Your changes are lost if you don't save them."),
-                            &[
-                                PromptButton::Ok("Save".into()),
-                                PromptButton::Other("Don't Save".into()),
-                                PromptButton::Cancel("Cancel".into()),
-                            ],
-                            cx,
-                        );
-                        let handle = window.window_handle();
-                        cx.spawn(async move |cx| {
-                            let Ok(answer) = answer.await else {
-                                return;
-                            };
-                            let close = app.update(cx, |app, cx| app.resolve_close(answer, cx));
-                            if close {
-                                let _ = handle.update(cx, |_, window, _| window.remove_window());
-                                app.update(cx, |app, cx| app.settings_closed(cx));
-                            }
-                        })
-                        .detach();
-                        false
-                    });
-                    let view = cx.new(|cx| SettingsView::new(app.clone(), window, cx));
-                    cx.new(|cx| Root::new(view, window, cx))
-                },
-            );
-            app.update(cx, |this, cx| {
+                    })
+                    .detach();
+                    false
+                });
+                let view = cx.new(|cx| SettingsView::new(app, window, cx));
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        );
+        self.settings_task = Some(cx.spawn(async move |this, cx| {
+            let result = window.await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings_task = None;
                 match result {
                     Ok(handle) => {
                         this.settings_window = Some(handle);
@@ -320,7 +324,7 @@ impl ProxyBear {
                 }
                 cx.notify();
             });
-        });
+        }));
     }
 }
 
