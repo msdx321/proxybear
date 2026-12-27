@@ -74,11 +74,10 @@ impl Connector {
             ssh.port,
             ssh.auth_method.as_str(),
         );
-        let ssh_config = Arc::new(client::Config {
-            nodelay: true,
-            keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
-            ..Default::default()
-        });
+        let mut ssh_config = client::Config::default();
+        ssh_config.nodelay = true;
+        ssh_config.keepalive_interval = Some(SSH_KEEPALIVE_INTERVAL);
+        let ssh_config = Arc::new(ssh_config);
         let (closed_tx, closed_rx) = oneshot::channel();
         let handler = Client {
             connector: Arc::clone(self),
